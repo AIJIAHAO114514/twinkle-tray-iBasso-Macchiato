@@ -17,15 +17,17 @@
 | **一键切回上次输出** | 面板按钮切换到上一次使用的音频设备（跨启动持久记录）；没有记录或该设备已拔出时，按设备列表顺延一位 |
 | **面板音量条** | 音量条跟随当前默认输出：Macchiato 走 HID 硬件音量，其他设备走 Windows 端点音量；静音时进度条和数值变红，点喇叭图标切换静音 |
 | **切换音频输出** | 音量条上方的「切换」按钮与右侧汉堡菜单相互独立：按钮一键切回上次输出（无目标时隐藏），菜单列出所有活动播放设备，当前设备带标记，未插入 DAC 时菜单仍可用 |
-| **图标状态** | DAC 是 Windows 默认播放设备时，托盘图标从空心星变为实心星。由 `IMMNotificationClient` 事件驱动，切换设备即时生效 |
+| **图标状态** | 实心/空心托盘图标可按规则切换：「设置 → 通用 → 托盘实心图标点亮规则」支持默认输出名称包含、Windows 上报的设备类型（耳机/耳麦/扬声器/显示器音频等）或精确指定播放设备；不匹配或断开时恢复空心。默认仍按名称包含 `macchiato`，与 Macchiato 的 HID 音量绑定相互独立；由 `IMMNotificationClient` 事件驱动，切换设备即时生效 |
 | **托盘增强** | tooltip 显示当前输出音量/静音状态；双击托盘图标静音当前输出；右键菜单直达 [Macchiato Web 控制台](https://ibasso.cn/uac/#/device/Macchiato) |
 | **移除自动更新** | 更新检查、下载器、设置页「更新」分页、使用统计上报全部删除 |
 
 ## 实现要点
 
-- `src/MacchiatoDevice.js` —— 直接讲 USB HID 协议（`node-hid`，可选依赖），自带热插拔监听和静音状态机
+- `src/MacchiatoDevice.js` —— 直接讲 USB HID 协议（`node-hid`，可选依赖），自带热插拔监听和静音状态机。HID 读取按需运行：只有面板或音量 OSD 可见时才启动读循环；面板关闭、纯亮度 OSD 或锁屏时中断读循环并停止 3 秒刷新，不再在后台轮询
+- `src/modules/tt-windows-utils/windows_hid_devices.cc` —— 原生 HID 热插拔通知：独立消息线程注册 `GUID_DEVINTERFACE_HID`，收到到达/移除通知后由 JS 去抖（150ms）并重新枚举一次，不再每 3 秒轮询 `hid.devices()`
 - `src/services/MacchiatoService.js` —— 主进程里唯一持有设备知识的地方，向上只暴露事件
-- `src/modules/tt-windows-utils` —— 新增原生能力：查询/切换默认渲染端点、读写并监听任意端点的 Windows 音量（COM）、同步读取按键状态
+- `src/trayActiveRule.js` —— 托盘实心图标规则的纯逻辑：按名称、Windows 端点 `formFactor` 类型或精确端点 ID 匹配当前默认输出；与 `audioDeviceMatch`（Macchiato HID 绑定）分离
+- `src/modules/tt-windows-utils` —— 新增原生能力：查询/切换默认渲染端点并读取其 Windows `PKEY_AudioEndpoint_FormFactor` 类型、读写并监听任意端点的 Windows 音量（COM）、同步读取按键状态
 - 音量写入按 25ms 合并，快速滚轮不会把 USB 或 COM 写入逐条堆积
 - 需要 Node.js 22+，Windows 10/11 x64
 
@@ -71,6 +73,7 @@ git tag -a v1.0.20 -m "..." && git push origin v1.0.20
 - 当前没有任何活动播放端点时，滚轮自动回落到调节显示器亮度
 - 实心图标只对默认星形托盘图标生效；选 `mdl2` / `fluent` 时没有实心版本
 - Macchiato 的静音是 HID 软件模拟（写入 0 并记住原值），退出程序后设备保持该状态；其他输出使用 Windows 原生静音
+- 面板与音量 OSD 都关闭时不读取 DAC，因此期间转动旋钮不会实时更新托盘提示；下次打开面板、滚动音量或双击静音时会先做一次按需校准（设备无回复时 200ms 后回退到缓存值）
 - 除中英外其余语言回退英文
 
 ---

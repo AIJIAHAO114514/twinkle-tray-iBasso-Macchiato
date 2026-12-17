@@ -60,6 +60,41 @@ std::string ReadStringProperty(IPropertyStore *store, const PROPERTYKEY &key) {
   return out;
 }
 
+// Same value as PKEY_AudioEndpoint_FormFactor from mmdeviceapi.h. Defining the
+// key locally avoids depending on the SDK's optional property-key import lib.
+const PROPERTYKEY kAudioEndpointFormFactor = {
+  { 0x1da5d803, 0xd492, 0x4edd, { 0x8c, 0x23, 0xe0, 0xc0, 0xff, 0xee, 0x7f, 0x0e } },
+  0
+};
+
+std::string ReadFormFactor(IPropertyStore *store) {
+  if (store == nullptr) return "unknown";
+
+  PROPVARIANT value;
+  PropVariantInit(&value);
+  UINT32 formFactor = static_cast<UINT32>(UnknownFormFactor);
+  std::string out = "unknown";
+  if (SUCCEEDED(store->GetValue(kAudioEndpointFormFactor, &value)) &&
+      SUCCEEDED(PropVariantToUInt32(value, &formFactor))) {
+    switch (static_cast<EndpointFormFactor>(formFactor)) {
+      case RemoteNetworkDevice: out = "remoteNetwork"; break;
+      case Speakers: out = "speakers"; break;
+      case LineLevel: out = "lineLevel"; break;
+      case Headphones: out = "headphones"; break;
+      case Microphone: out = "microphone"; break;
+      case Headset: out = "headset"; break;
+      case Handset: out = "handset"; break;
+      case UnknownDigitalPassthrough: out = "digitalPassthrough"; break;
+      case SPDIF: out = "spdif"; break;
+      case DigitalAudioDisplayDevice: out = "digitalAudioDisplay"; break;
+      case UnknownFormFactor: out = "unknown"; break;
+      default: out = "unknown"; break;
+    }
+  }
+  PropVariantClear(&value);
+  return out;
+}
+
 // Short-lived COM apartment for individual queries and writes. Watcher
 // registration keeps its own reference instead, because it is unregistered
 // later through the same apartment.
@@ -333,13 +368,14 @@ Napi::Object BuildRenderDevice(Napi::Env env, IPropertyStore *store,
   out.Set("displayName", Napi::String::New(env, displayName));
   out.Set("id", Napi::String::New(env, WideToUtf8(id.c_str())));
   out.Set("isDefault", Napi::Boolean::New(env, isDefault));
+  out.Set("formFactor", Napi::String::New(env, ReadFormFactor(store)));
   return out;
 }
 
 }  // namespace
 
 // Returns every active render endpoint:
-//   [{ endpointName, deviceName, displayName, id, isDefault }]
+//   [{ endpointName, deviceName, displayName, id, isDefault, formFactor }]
 // isDefault reflects the eConsole role, which is what the tray icon follows.
 Napi::Value GetRenderDevices(const Napi::CallbackInfo &info) {
   Napi::Env env = info.Env();
@@ -506,6 +542,7 @@ Napi::Value GetDefaultRenderDevice(const Napi::CallbackInfo &info) {
     out.Set("deviceName", Napi::String::New(env, deviceName));
     out.Set("displayName", Napi::String::New(env, displayName));
     out.Set("id", Napi::String::New(env, id));
+    out.Set("formFactor", Napi::String::New(env, ReadFormFactor(store)));
     result = out;
   }
 

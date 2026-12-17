@@ -31,13 +31,19 @@ const READ_VOLUME_COMMAND = Buffer.from([
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 ]);
 
-// hid.devices() enumerates every HID device through SetupAPI and costs ~11ms on
-// a normal desktop (measured with 24 devices). Unplugging is already caught by
-// the HID error event, so this poll only has to notice a *new* device: 3s keeps
-// the cost at ~0.4% of one core instead of ~1.1%.
-const DEVICE_WATCH_INTERVAL = 3000;   // hotplug polling
-const STATE_REFRESH_INTERVAL = 3000;  // re-read volume so manual knob turns are picked up
+// Hotplug is event-driven through Windows HID interface notifications. A
+// composite device can emit several notifications for one plug/unplug, so
+// coalesce them before enumerating HID devices once.
+const DEVICE_CHANGE_DEBOUNCE_MS = 150;
+// Only used while the volume panel/OSD is visible. Reads let the UI pick up
+// manual knob turns and hardware-side changes without touching HID in the
+// background for the rest of the session.
+const STATE_REFRESH_INTERVAL = 3000;
 const WRITE_SETTLE_MS = 250;          // ignore refreshes right after our own write
+// A relative wheel step or tray mute from an idle state first asks the device
+// for its real level. If the firmware never answers, fall back to the cached
+// level after this short delay instead of leaving the action stuck.
+const READ_REPLY_TIMEOUT_MS = 200;
 // A free-spinning wheel can produce >100 ticks per second; coalescing keeps the
 // DAC from queueing a write per tick while the UI still updates instantly.
 const WRITE_COALESCE_MS = 25;
@@ -109,7 +115,16 @@ class MacchiatoDevice extends EventEmitter {
     this._writeTimer = null;
     this._writeFailures = 0;
     this._refreshTimer = null;
-    this._watchTimer = null;
+    this._watchDebounceTimer = null;
+    this._watching = false;
+    this._pollingActive = false;
+    this._pollSuspended = false;
+    this._deviceWatch = options.deviceWatch;
+    this._pendingDelta = 0;
+    this._pendingToggleMute = false;
+    this._pendingReadTimer = null;
+    this._readActive = false;
+    this._pendingRead = null;
 
     this._unsupported = false;   // node-hid missing
   }
@@ -181,30 +196,34 @@ class MacchiatoDevice extends EventEmitter {
     this.preMuteVolume = null;
     this.volume = null;
 
-    this.hid.on('data', buffer => this._handleReport(buffer));
-    this.hid.on('error', error => {
-      console.log('Macchiato: HID error:', error.message);
-      this._handleDisconnect();
-    });
-
     this.emit('connected', this.getState());
     this._emitChange();
 
-    this.refresh();
-    this._startRefreshTimer();
+    this._syncRefreshTimer();
     return true;
   }
 
   closeHandle() {
     this._stopRefreshTimer();
+    this._clearPendingChanges();
+    this._readActive = false;
     if (this._writeTimer) {
       clearTimeout(this._writeTimer);
       this._writeTimer = null;
     }
     this._writeFailures = 0;
-    if (this.hid) {
-      try { this.hid.close(); } catch (e) { /* already gone */ }
+    const hid = this.hid;
+    const pendingRead = this._pendingRead;
+    if (hid && pendingRead) {
+      // node-hid refuses to close while a read worker is still unwinding.
+      // Interrupt it and let its callback close the handle once it is safe.
+      pendingRead.canceled = true;
+      pendingRead.closeWhenIdle = true;
+      try { hid.pause(); } catch (e) { /* already gone */ }
+    } else if (hid) {
+      try { hid.close(); } catch (e) { /* already gone */ }
     }
+    this._pendingRead = null;
     this.hid = null;
     this.devicePath = null;
   }
@@ -230,28 +249,128 @@ class MacchiatoDevice extends EventEmitter {
 
   // ── Hotplug watcher ──────────────────────────────────────────────
 
-  startWatcher() {
-    if (this._watchTimer) return;
-    if (!this._loadHid()) return;
+  _loadDeviceWatch() {
+    if (this._deviceWatch !== undefined) return this._deviceWatch;
+    try {
+      this._deviceWatch = require('tt-windows-utils')?.HidDevices || null;
+    } catch (e) {
+      this._deviceWatch = null;
+      console.log('Macchiato: could not load HID device notifications:', e.message);
+    }
+    return this._deviceWatch;
+  }
 
-    this._watchTimer = setInterval(() => {
-      const present = MacchiatoDevice.findDevice(this._hidModule) !== null;
-      if (present && !this.connected) {
-        this.open();
-      } else if (!present && this.connected) {
-        this._handleDisconnect();
+  startWatcher() {
+    if (this._watching) return true;
+
+    const watch = this._loadDeviceWatch();
+    if (!watch || typeof watch.startWatch !== 'function') {
+      console.log('Macchiato: HID device notifications are unavailable');
+      return false;
+    }
+
+    this._watching = true;
+    try {
+      if (watch.startWatch(() => this._schedulePresenceCheck()) === false) {
+        this._watching = false;
+        console.log('Macchiato: could not subscribe to HID device notifications');
+        return false;
       }
-    }, DEVICE_WATCH_INTERVAL);
+    } catch (e) {
+      this._watching = false;
+      console.log('Macchiato: could not subscribe to HID device notifications:', e.message);
+      return false;
+    }
+
+    // Notifications only report changes after registration, so establish the
+    // initial presence once. There is no periodic fallback enumeration here.
+    this._syncPresence();
+    return true;
   }
 
   stopWatcher() {
-    if (this._watchTimer) {
-      clearInterval(this._watchTimer);
-      this._watchTimer = null;
+    if (this._watchDebounceTimer) {
+      clearTimeout(this._watchDebounceTimer);
+      this._watchDebounceTimer = null;
+    }
+    if (!this._watching) return;
+    this._watching = false;
+    try { this._deviceWatch?.stopWatch?.(); } catch (e) { /* native module may be gone */ }
+  }
+
+  _schedulePresenceCheck() {
+    if (!this._watching || this._watchDebounceTimer) return;
+    this._watchDebounceTimer = setTimeout(() => {
+      this._watchDebounceTimer = null;
+      if (this._watching) this._syncPresence();
+    }, DEVICE_CHANGE_DEBOUNCE_MS);
+    if (this._watchDebounceTimer.unref) this._watchDebounceTimer.unref();
+  }
+
+  _syncPresence() {
+    const hid = this._loadHid();
+    if (!hid) return;
+    const present = MacchiatoDevice.findDevice(hid) !== null;
+    if (present && !this.connected) {
+      this.open();
+    } else if (!present && this.connected) {
+      this._handleDisconnect();
     }
   }
 
   // ── Volume I/O ───────────────────────────────────────────────────
+
+  // node-hid's convenience "data" listener polls the device every 50 ms even
+  // when no report is expected. Drive its read API ourselves so the pending
+  // read can be interrupted as soon as the volume UI closes, leaving no HID
+  // worker running in the background.
+  _issueRead() {
+    if (!this._readActive || !this.hid || this._pendingRead) return;
+    const hid = this.hid;
+    const pendingRead = { canceled: false, closeWhenIdle: false };
+    this._pendingRead = pendingRead;
+    try {
+      hid.read((error, data) => {
+        if (this._pendingRead === pendingRead) this._pendingRead = null;
+        if (pendingRead.closeWhenIdle) {
+          try { hid.close(); } catch (e) { /* already closed */ }
+        }
+        if (pendingRead.canceled) {
+          // Reactivated while the interrupted read was still unwinding.
+          if (this._readActive && this.hid === hid) this._issueRead();
+          return;
+        }
+        if (!this._readActive || this.hid !== hid) return;
+        if (error) {
+          this._readActive = false;
+          console.log('Macchiato: HID read failed:', error.message || error);
+          this._handleDisconnect();
+          return;
+        }
+        this._handleReport(data);
+        this._issueRead();
+      });
+    } catch (e) {
+      this._pendingRead = null;
+      this._readActive = false;
+      console.log('Macchiato: failed to start HID read:', e.message);
+      this._handleDisconnect();
+    }
+  }
+
+  _startReader() {
+    if (!this.hid || this._readActive) return;
+    this._readActive = true;
+    this._issueRead();
+  }
+
+  _stopReader() {
+    const pendingRead = this._pendingRead;
+    this._readActive = false;
+    if (!pendingRead) return;
+    pendingRead.canceled = true;
+    try { this.hid?.pause?.(); } catch (e) { /* handle may be gone */ }
+  }
 
   _write(buffer) {
     if (!this.hid) return false;
@@ -299,9 +418,24 @@ class MacchiatoDevice extends EventEmitter {
     this._write(READ_VOLUME_COMMAND);
   }
 
-  _startRefreshTimer() {
-    this._stopRefreshTimer();
+  _canPoll() {
+    return !!(this.connected && this._pollingActive && !this._pollSuspended);
+  }
+
+  _syncRefreshTimer() {
+    if (!this._canPoll()) {
+      this._stopRefreshTimer();
+      this._stopReader();
+      return;
+    }
+    this._startReader();
+    if (this._refreshTimer) return;
     this._refreshTimer = setInterval(() => this.refresh(), STATE_REFRESH_INTERVAL);
+    // Opening the volume UI should show the device's current level promptly
+    // rather than waiting for the first interval. One read here also catches a
+    // knob that moved while the panel was closed. A pending idle adjustment
+    // has already sent its own read; do not stack a second overlapping reply.
+    if (!this._pendingReadTimer) this.refresh();
   }
 
   _stopRefreshTimer() {
@@ -311,28 +445,126 @@ class MacchiatoDevice extends EventEmitter {
     }
   }
 
-  // ── Lock-screen suspension ───────────────────────────────────────
-  // The hotplug watcher enumerates every HID device and the refresh timer
-  // reads the DAC every few seconds. Both touch the HID stack, which keeps the
-  // session's input idle timer from ever expiring, so the display never blanks
-  // on lock. Stop both while the session is locked.
+  _clearPendingChanges() {
+    if (this._pendingReadTimer) {
+      clearTimeout(this._pendingReadTimer);
+      this._pendingReadTimer = null;
+    }
+    this._pendingDelta = 0;
+    this._pendingToggleMute = false;
+  }
+
+  // A relative change or mute toggle is only safe against a level we have
+  // actually read. While the volume UI is closed the cache may be older than
+  // a knob turn, so ask for one on-demand report and act on its reply.
+  _needsFreshRead() {
+    return !this._pollingActive && this.volume !== null;
+  }
+
+  _queuePendingChange(delta = 0, toggle = false) {
+    if (delta !== 0) this._pendingDelta += delta;
+    if (toggle) this._pendingToggleMute = true;
+    if (this._pendingReadTimer) return;
+
+    // Arm the fallback before the read so even a synchronous report cannot
+    // leave a stale timer behind.
+    this._pendingReadTimer = setTimeout(() => this._flushPendingChanges(), READ_REPLY_TIMEOUT_MS);
+    this.refresh();
+  }
+
+  _flushPendingChanges() {
+    this._pendingReadTimer = null;
+    const delta = this._pendingDelta;
+    const toggle = this._pendingToggleMute;
+    this._pendingDelta = 0;
+    this._pendingToggleMute = false;
+    if (!this.connected) return;
+
+    if (delta !== 0) {
+      const base = this.volume === null ? this.fallbackVolume : this.volume;
+      this.setVolume(base + delta);
+    }
+    if (toggle) this._toggleMuteNow();
+  }
+
+  // ── On-demand polling / lock-screen suspension ───────────────────
+  // The volume UI tells us when it is visible. With it closed there is no
+  // periodic HID I/O at all: hotplug arrives as a Windows notification and
+  // unsolicited reports are still handled if the device sends them. While
+  // visible, read on open and then every STATE_REFRESH_INTERVAL so knob turns
+  // appear in the UI. Locking forces both polling and the watcher off.
+
+  setPollingActive(active) {
+    const next = !!active;
+    if (this._pollingActive !== next) {
+      this._pollingActive = next;
+      // Opening the UI is also a cheap reconciliation point: it discovers a
+      // device if notifications are unavailable, or heals a missed removal.
+      if (next) this._syncPresence();
+    }
+    this._syncRefreshTimer();
+  }
 
   suspendPolling() {
+    if (this._pollSuspended) return;
     this._pollSuspended = true;
-    this.stopWatcher();
     this._stopRefreshTimer();
+    this._stopReader();
+    this.stopWatcher();
   }
 
   resumePolling() {
     if (!this._pollSuspended) return;
     this._pollSuspended = false;
     this.startWatcher();
-    if (this.connected) this._startRefreshTimer();
+    this._syncRefreshTimer();
   }
 
   _handleReport(buffer) {
     const volume = parseVolumeReport(buffer);
     if (volume === null) return;
+
+    const hasPendingChange = !!this._pendingReadTimer ||
+      this._pendingDelta !== 0 ||
+      this._pendingToggleMute;
+    if (hasPendingChange) {
+      if (this._pendingReadTimer) {
+        clearTimeout(this._pendingReadTimer);
+        this._pendingReadTimer = null;
+      }
+      const delta = this._pendingDelta;
+      const toggle = this._pendingToggleMute;
+      this._pendingDelta = 0;
+      this._pendingToggleMute = false;
+
+      let base;
+      let adoptedChange = false;
+      if (this.muted && volume === 0) {
+        // A muted device still reports zero. Relative control keeps using the
+        // remembered level and unmutes, matching the active-UI behavior.
+        base = this.volume === null ? this.fallbackVolume : this.volume;
+      } else {
+        if (this.muted) {
+          this.muted = false;
+          this.preMuteVolume = null;
+          adoptedChange = true;
+        }
+        if (this.volume !== volume) adoptedChange = true;
+        this.volume = volume;
+        this.fallbackVolume = volume;
+        base = volume;
+      }
+
+      if (delta !== 0) {
+        this.setVolume(base + delta);
+      } else if (toggle) {
+        this._toggleMuteNow();
+      } else if (adoptedChange) {
+        this._emitChange();
+      }
+      if (delta !== 0 && toggle) this._toggleMuteNow();
+      return;
+    }
 
     if (this.muted) {
       // While muted the device reports 0; keep our remembered level instead.
@@ -372,6 +604,10 @@ class MacchiatoDevice extends EventEmitter {
 
   adjustVolume(delta) {
     if (!this.connected) return false;
+    if (this._needsFreshRead()) {
+      this._queuePendingChange(delta);
+      return true;
+    }
     if (this.volume === null) this.refresh();
     const base = this.volume === null ? this.fallbackVolume : this.volume;
     return this.setVolume(base + delta);
@@ -379,7 +615,14 @@ class MacchiatoDevice extends EventEmitter {
 
   toggleMute() {
     if (!this.connected) return false;
+    if (this._needsFreshRead()) {
+      this._queuePendingChange(0, true);
+      return true;
+    }
+    return this._toggleMuteNow();
+  }
 
+  _toggleMuteNow() {
     if (this.muted) {
       const restore = this.preMuteVolume === null ? (this.volume || 50) : this.preMuteVolume;
       this.muted = false;

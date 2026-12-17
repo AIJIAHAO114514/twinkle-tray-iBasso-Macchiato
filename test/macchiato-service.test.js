@@ -390,3 +390,156 @@ test('volume preview is a separate pointer-release signal', () => {
   handlers['macchiato-preview-volume']()
   assert.strictEqual(previews, 1)
 })
+
+test('only a visible volume UI enables live HID polling', () => {
+  const device = fakeHid()
+  const calls = []
+  device.setPollingActive = (active) => calls.push(active)
+  const service = makeService(fakeAudio(), device)
+
+  service.setVolumeUiVisible(true)
+  service.setVolumeUiVisible(true)
+  service.setVolumeUiVisible(false)
+  service.setVolumeUiVisible(false)
+
+  assert.deepStrictEqual(calls, [true, false])
+})
+
+test('lock suspension pauses HID and audio watches until unlock', () => {
+  const calls = []
+  const device = fakeHid()
+  device.suspendPolling = () => calls.push('device-suspend')
+  device.resumePolling = () => calls.push('device-resume')
+  const service = makeService(fakeAudio(), device)
+  service.stopAudioWatch = () => calls.push('audio-stop')
+  service.startAudioWatch = () => calls.push('audio-start')
+
+  service.suspendPolling()
+  service.suspendPolling()
+  service.resumePolling()
+  service.resumePolling()
+
+  assert.deepStrictEqual(calls, [
+    'device-suspend',
+    'audio-stop',
+    'device-resume',
+    'audio-start'
+  ])
+})
+
+test('preparing the volume panel waits for the first DAC reading', async () => {
+  const device = fakeHid({ volume: null })
+  const polling = []
+  device.setPollingActive = (active) => polling.push(active)
+  const service = makeService(fakeAudio(), device)
+  service.currentOutput = { id: 'dac', displayName: 'Macchiato', isDac: true }
+
+  const ready = service.prepareVolumeDisplay(200)
+  assert.deepStrictEqual(polling, [true])
+  assert.strictEqual(service.activeVolume.available, false)
+
+  setTimeout(() => {
+    device.volume = 55
+    service.emit('change', service.getState())
+  }, 15)
+
+  assert.strictEqual(await ready, true)
+  assert.strictEqual(service.activeVolume.volume, 55)
+})
+
+test('preparing the volume panel times out without hiding the panel', async () => {
+  const device = fakeHid({ volume: null })
+  device.setPollingActive = () => {}
+  const service = makeService(fakeAudio(), device)
+  service.currentOutput = { id: 'dac', displayName: 'Macchiato', isDac: true }
+
+  assert.strictEqual(await service.prepareVolumeDisplay(15), false)
+  assert.strictEqual(service.activeVolume.available, false)
+})
+
+test('tray icon rule is independent from the Macchiato endpoint binding', () => {
+  let devices = [
+    {
+      id: 'dac',
+      displayName: '耳机 (Macchiato)',
+      deviceName: 'iBasso Macchiato',
+      endpointName: '耳机',
+      formFactor: 'headphones',
+      isDefault: true
+    },
+    {
+      id: 'spk',
+      displayName: '扬声器 (Realtek(R) Audio)',
+      formFactor: 'speakers',
+      isDefault: false
+    }
+  ]
+  const settings = {
+    audioDeviceMatch: 'Macchiato',
+    trayActiveMode: 'type',
+    trayActiveType: 'speakers'
+  }
+  const service = makeService(fakeAudio({
+    getRenderDevices: () => devices,
+    getRenderDeviceVolume: () => ({ volume: 50, muted: false })
+  }), fakeHid(), settings)
+  const iconStates = []
+  service.on('tray-active', active => iconStates.push(active))
+
+  // The DAC is still bound to HID volume, but its form factor is headphones,
+  // so the speaker-only icon rule keeps the original outline.
+  service.refreshAudioOutput()
+  assert.strictEqual(service.currentOutput.isDac, true)
+  assert.strictEqual(service.canControlVolume, true)
+  assert.strictEqual(service.trayIconActive, false)
+
+  // A non-DAC default can light the icon on its own if it matches the rule.
+  devices = devices.map(device => ({ ...device, isDefault: device.id === 'spk' }))
+  service.refreshAudioOutput()
+  assert.strictEqual(service.currentOutput.isDac, false)
+  assert.strictEqual(service.trayIconActive, true)
+
+  // Specific-device mode is exact: switching to an identically typed but
+  // different endpoint turns the icon back to outline.
+  settings.trayActiveMode = 'device'
+  settings.trayActiveDeviceId = 'spk'
+  devices = [
+    { id: 'other', displayName: 'Other Headphones', formFactor: 'headphones', isDefault: true },
+    ...devices
+  ].map(device => ({ ...device, isDefault: device.id === 'other' }))
+  service.refreshAudioOutput()
+  assert.strictEqual(service.trayIconActive, false)
+  assert.deepStrictEqual(iconStates, [true, false])
+})
+
+test('switching the default output immediately updates the tray highlight', async () => {
+  const devices = [
+    {
+      id: 'dac',
+      displayName: '耳机 (Macchiato)',
+      deviceName: 'iBasso Macchiato',
+      formFactor: 'headphones',
+      isDefault: true
+    },
+    {
+      id: 'spk',
+      displayName: '扬声器 (Realtek(R) Audio)',
+      formFactor: 'speakers',
+      isDefault: false
+    }
+  ]
+  const service = makeService(fakeAudio({
+    getRenderDevices: () => devices,
+    getRenderDeviceVolume: () => ({ volume: 50, muted: false })
+  }), fakeHid(), {
+    trayActiveMode: 'device',
+    trayActiveDeviceId: 'spk'
+  })
+
+  service.refreshAudioOutput()
+  assert.strictEqual(service.trayIconActive, false)
+
+  const result = await service.setDefaultOutput('spk')
+  assert.strictEqual(result.ok, true)
+  assert.strictEqual(service.trayIconActive, true)
+})

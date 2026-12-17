@@ -28,6 +28,7 @@
     "windows_app_startup.cc",
     "windows_display_brightness.cc",
     "windows_audio_device.cc",
-    "windows_key_state.cc"
+    "windows_key_state.cc",
+    "windows_hid_devices.cc"
   ]
 }

@@ -8,6 +8,7 @@ const WindowMaterial = require("bindings")("windows_window_material");
 const DisplayBrightness = require("bindings")("windows_display_brightness");
 const AudioDevice = require("bindings")("windows_audio_device");
 const KeyState = require("bindings")("windows_key_state");
+const HidDevices = require("bindings")("windows_hid_devices");
 
 module.exports = {
     BrightnessKeys: {
@@ -62,6 +63,13 @@ module.exports = {
     },
     KeyState: {
         isKeyPressed: KeyState.isKeyPressed
+    },
+    HidDevices: {
+        // Registers for Windows HID interface arrival/removal notifications.
+        // The callback is intentionally content-free; callers re-enumerate HID
+        // devices after debouncing instead of polling on a timer.
+        startWatch: HidDevices.startHidWatch,
+        stopWatch: HidDevices.stopHidWatch
     },
     WindowMaterial: {
         setWindowMaterial: (hwnd, materialType = 1, cornersType = 2, darkModeSupported = true) => {

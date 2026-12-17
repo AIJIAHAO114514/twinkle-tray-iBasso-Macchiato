@@ -133,6 +133,20 @@ const MODIFIER_KEY_NAMES = {
 // Mouse buttons, indexed by MouseEvent.button
 const MOUSE_BUTTON_VK = [0x01, 0x04, 0x02, 0x05, 0x06]
 
+// EndpointFormFactor values exposed by tt-windows-utils, in the order shown
+// under Settings -> General -> Solid tray icon rule.
+const TRAY_ACTIVE_TYPE_OPTIONS = [
+    "headphones",
+    "headset",
+    "speakers",
+    "lineLevel",
+    "digitalAudioDisplay",
+    "spdif",
+    "remoteNetwork",
+    "digitalPassthrough",
+    "unknown"
+]
+
 function modifierKeyLabel(vk, T) {
     if (vk === null || vk === undefined) return T.t("SETTINGS_HOTKEYS_SCROLL_MODIFIER_NONE")
     const name = MODIFIER_KEY_NAMES[vk]
@@ -181,7 +195,8 @@ export default class SettingsWindow extends PureComponent {
             addFeatureMonitor: "",
             addFeatureValue: "",
             addFeatureError: false,
-            ddcSafetyStatus: false
+            ddcSafetyStatus: false,
+            audioOutputs: []
         }
         this.numMonitors = 0
         this.downKeys = {}
@@ -221,6 +236,7 @@ export default class SettingsWindow extends PureComponent {
         window.ipc.send("sendSettingsWindowPos")
         window.ipc.send('request-localization')
         window.requestDDCSafetyStatus()
+        this.refreshAudioOutputs()
         window.reactReady = true
     }
 
@@ -1352,10 +1368,48 @@ export default class SettingsWindow extends PureComponent {
         </div>)
     }
 
+    trayActiveRule = () => {
+        const raw = this.state.rawSettings || {}
+        return {
+            trayActiveMode: raw.trayActiveMode || "name",
+            trayActiveName: (raw.trayActiveName === undefined ? "macchiato" : raw.trayActiveName),
+            trayActiveType: raw.trayActiveType || "headphones",
+            trayActiveDeviceId: raw.trayActiveDeviceId || "",
+            trayActiveDeviceName: raw.trayActiveDeviceName || ""
+        }
+    }
+
+    refreshAudioOutputs = async () => {
+        try {
+            const outputs = await window.getAudioOutputs()
+            if (Array.isArray(outputs)) this.setState({ audioOutputs: outputs })
+        } catch (e) {
+            console.log("Could not read playback devices for the tray icon rule", e)
+        }
+    }
+
+    updateTrayActiveRule = (changes) => {
+        const next = { ...this.trayActiveRule(), ...changes }
+        this.setState({ rawSettings: { ...this.state.rawSettings, ...next } })
+        window.sendSettings(changes)
+        if (changes.trayActiveMode === "device") this.refreshAudioOutputs()
+    }
+
     render() {
         const hasNativeBrightnessHotkey = this.state.hotkeys?.some(hotkey => (
             hotkey.accelerator === "BrightnessUp" || hotkey.accelerator === "BrightnessDown"
         ))
+        const trayActiveRule = this.trayActiveRule()
+        const audioOutputs = this.state.audioOutputs || []
+        const selectedOutputMissing = !!trayActiveRule.trayActiveDeviceId &&
+            !audioOutputs.some(output => output.id === trayActiveRule.trayActiveDeviceId)
+        const trayActiveHint = trayActiveRule.trayActiveMode === "type"
+            ? T.t("SETTINGS_GENERAL_TRAY_ACTIVE_TYPE_NOTE")
+            : trayActiveRule.trayActiveMode === "device"
+                ? T.t("SETTINGS_GENERAL_TRAY_ACTIVE_DEVICE_NOTE")
+                : trayActiveRule.trayActiveMode === "off"
+                    ? T.t("SETTINGS_GENERAL_TRAY_ACTIVE_NOTE_OFF")
+                    : T.t("SETTINGS_GENERAL_TRAY_ACTIVE_NAME_DESC")
 
         return (
             <SafeRender>
@@ -1425,6 +1479,56 @@ export default class SettingsWindow extends PureComponent {
                                             </div>
                                         </div>
                                     )} />
+
+                                    <SettingsOption className="tray-active-rule" title={T.t("SETTINGS_GENERAL_TRAY_ACTIVE_TITLE")} description={T.t("SETTINGS_GENERAL_TRAY_ACTIVE_DESC")} expandable={true} startExpanded={true}>
+                                        <SettingsChild title={T.t("SETTINGS_GENERAL_TRAY_ACTIVE_MODE_TITLE")} input={
+                                            <select value={trayActiveRule.trayActiveMode} onChange={e => this.updateTrayActiveRule({ trayActiveMode: e.target.value })}>
+                                                <option value="name">{T.t("SETTINGS_GENERAL_TRAY_ACTIVE_MODE_NAME")}</option>
+                                                <option value="type">{T.t("SETTINGS_GENERAL_TRAY_ACTIVE_MODE_TYPE")}</option>
+                                                <option value="device">{T.t("SETTINGS_GENERAL_TRAY_ACTIVE_MODE_DEVICE")}</option>
+                                                <option value="off">{T.t("SETTINGS_GENERAL_TRAY_ACTIVE_MODE_OFF")}</option>
+                                            </select>
+                                        } />
+                                        {trayActiveRule.trayActiveMode === "name" ? (
+                                            <SettingsChild title={T.t("SETTINGS_GENERAL_TRAY_ACTIVE_NAME_TITLE")} input={
+                                                <input type="text" value={trayActiveRule.trayActiveName} placeholder="macchiato" onChange={e => this.updateTrayActiveRule({ trayActiveName: e.target.value })} />
+                                            } />
+                                        ) : null}
+                                        {trayActiveRule.trayActiveMode === "type" ? (
+                                            <SettingsChild title={T.t("SETTINGS_GENERAL_TRAY_ACTIVE_TYPE_TITLE")} input={
+                                                <select value={trayActiveRule.trayActiveType} onChange={e => this.updateTrayActiveRule({ trayActiveType: e.target.value })}>
+                                                    {TRAY_ACTIVE_TYPE_OPTIONS.map(type => (
+                                                        <option key={type} value={type}>{T.t("SETTINGS_GENERAL_TRAY_ACTIVE_TYPE_" + type.toUpperCase())}</option>
+                                                    ))}
+                                                </select>
+                                            } />
+                                        ) : null}
+                                        {trayActiveRule.trayActiveMode === "device" ? (
+                                            <SettingsChild title={T.t("SETTINGS_GENERAL_TRAY_ACTIVE_DEVICE_TITLE")} input={
+                                                <select value={trayActiveRule.trayActiveDeviceId} title={trayActiveRule.trayActiveDeviceName || undefined} onFocus={this.refreshAudioOutputs} onChange={e => {
+                                                    const id = e.target.value
+                                                    const output = audioOutputs.find(item => item.id === id)
+                                                    this.updateTrayActiveRule({
+                                                        trayActiveDeviceId: id,
+                                                        trayActiveDeviceName: id
+                                                            ? (output ? (output.displayName || output.endpointName || output.deviceName || "") : trayActiveRule.trayActiveDeviceName)
+                                                            : ""
+                                                    })
+                                                }}>
+                                                    <option value="">{T.t("SETTINGS_GENERAL_TRAY_ACTIVE_DEVICE_PLACEHOLDER")}</option>
+                                                    {selectedOutputMissing ? (
+                                                        <option value={trayActiveRule.trayActiveDeviceId}>
+                                                            {T.t("SETTINGS_GENERAL_TRAY_ACTIVE_DEVICE_MISSING", trayActiveRule.trayActiveDeviceName || trayActiveRule.trayActiveDeviceId)}
+                                                        </option>
+                                                    ) : null}
+                                                    {audioOutputs.map(output => (
+                                                        <option key={output.id} value={output.id}>{output.displayName || output.endpointName || output.deviceName || output.id}</option>
+                                                    ))}
+                                                </select>
+                                            } />
+                                        ) : null}
+                                        <div className="tray-active-hint">{trayActiveHint}</div>
+                                    </SettingsOption>
 
                                 </div>
 

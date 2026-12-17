@@ -2,6 +2,7 @@ const { EventEmitter } = require('events')
 
 const MacchiatoDevice = require('../MacchiatoDevice')
 const { AudioDevice } = require('tt-windows-utils')
+const { matchesTrayActiveRule } = require('../trayActiveRule')
 
 // The COM notification is the primary signal; this reconciliation timer only
 // exists because a session change can silently stop callbacks, and losing the
@@ -44,7 +45,7 @@ function clampVolume(value) {
  *   change        (state)  active volume, mute or current output changed
  *   connected     ()       DAC opened
  *   disconnected  ()       DAC went away
- *   audio-match   (bool)   default playback endpoint started/stopped matching
+ *   tray-active   (bool)   the default playback endpoint entered/left the tray icon rule
  *   audio-output  (state)  DAC playback endpoint availability or default state
  */
 class MacchiatoService extends EventEmitter {
@@ -57,8 +58,7 @@ class MacchiatoService extends EventEmitter {
     // restarts. Failures must never break the audio path itself.
     this.onLastUsedOutput = onLastUsedOutput
     this.device = null
-    // null = not resolved yet, so the first probe always publishes a value.
-    this.audioOutputMatches = null
+    this.trayIconActive = false
     this.audioOutput = { ...EMPTY_AUDIO_OUTPUT }
     this.quickSwitchOutput = { ...EMPTY_AUDIO_OUTPUT }
     this.currentOutput = { ...EMPTY_CURRENT_OUTPUT }
@@ -70,6 +70,9 @@ class MacchiatoService extends EventEmitter {
     this._systemVolumeTimer = null
     this._pendingSystemVolume = null
     this._disposed = false
+    // Whether the volume row (panel) or the volume OSD is on screen. HID
+    // reads only run while this is true; hotplug remains event-driven.
+    this._volumeUiVisible = false
   }
 
   init() {
@@ -89,6 +92,7 @@ class MacchiatoService extends EventEmitter {
 
     this.device.open()
     this.device.startWatcher()
+    this.device.setPollingActive?.(this._volumeUiVisible)
     this.startAudioWatch()
   }
 
@@ -294,9 +298,8 @@ class MacchiatoService extends EventEmitter {
   }
 
   // ── Lock-screen suspension ───────────────────────────────────────
-  // Gated by the settings toggles "Disable on Lock Screen"; electron.js calls
-  // these on powerMonitor lock/unlock so the DAC polling stops while the
-  // session is locked.
+  // electron.js calls these unconditionally on powerMonitor lock/unlock so
+  // HID reads and audio-device callbacks stop while the session is locked.
 
   suspendPolling() {
     if (this._pollingSuspended) return
@@ -310,6 +313,48 @@ class MacchiatoService extends EventEmitter {
     this._pollingSuspended = false
     try { this.device?.resumePolling?.() } catch (e) { /* device may be gone */ }
     this.startAudioWatch()
+  }
+
+  // The volume row (in the ordinary panel) and the volume OSD are the only
+  // places that need live HID readings. Closing the panel or showing only a
+  // brightness OSD stops periodic reads.
+  setVolumeUiVisible(visible) {
+    const next = !!visible
+    if (this._volumeUiVisible === next) return
+    this._volumeUiVisible = next
+    try { this.device?.setPollingActive?.(next) } catch (e) { /* device may be gone */ }
+  }
+
+  // The panel normally opens with a cached reading. After startup (or a
+  // reconnect) there is no cache yet, so briefly wait for the first HID reply
+  // before showing the panel. Otherwise the volume row would pop in a moment
+  // after the rest of the panel. Resolves false after timeoutMs if the device
+  // does not answer; the panel still opens and polling continues normally.
+  prepareVolumeDisplay(timeoutMs = 150) {
+    const needsFirstReading = this.currentOutput?.isDac &&
+      this.connected &&
+      this.device?.volume === null
+    this.setVolumeUiVisible(true)
+    if (!needsFirstReading || this._activeVolume().available) return Promise.resolve(true)
+
+    return new Promise(resolve => {
+      let settled = false
+      const finish = (ready) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.removeListener('change', onChange)
+        resolve(ready)
+      }
+      const onChange = () => {
+        if (this._activeVolume().available) finish(true)
+      }
+      const timer = setTimeout(() => finish(false), Math.max(0, Number(timeoutMs) || 0))
+      this.on('change', onChange)
+      // A cached system reading or an already-arrived report can satisfy the
+      // condition without another event.
+      onChange()
+    })
   }
 
   // ── Default output device ────────────────────────────────────────
@@ -467,6 +512,7 @@ class MacchiatoService extends EventEmitter {
           displayName: dacEndpoint.displayName || ""
         }
       : { ...EMPTY_AUDIO_OUTPUT })
+    this._applyTrayActive(current)
     this.quickSwitchOutput = this._buildQuickSwitchOutput(devices)
 
     this._syncVolumeWatch(current?.id || null)
@@ -484,12 +530,13 @@ class MacchiatoService extends EventEmitter {
 
     this.audioOutput = next
     if (outputChanged) this.emit('audio-output', this.getAudioOutputState())
+  }
 
-    const matched = next.isDefault
-    if (matched !== this.audioOutputMatches) {
-      this.audioOutputMatches = matched
-      this.emit('audio-match', matched)
-    }
+  _applyTrayActive(defaultDevice) {
+    const active = matchesTrayActiveRule(defaultDevice, this.getSettings?.() || {})
+    if (active === this.trayIconActive) return
+    this.trayIconActive = active
+    this.emit('tray-active', active)
   }
 
   _syncVolumeWatch(deviceId) {
@@ -612,6 +659,7 @@ class MacchiatoService extends EventEmitter {
           displayName: dacEndpoint.displayName || ""
         }
       : { ...EMPTY_AUDIO_OUTPUT })
+    this._applyTrayActive(endpoint)
     this.quickSwitchOutput = this._buildQuickSwitchOutput(optimisticDevices)
 
     this._syncVolumeWatch(endpoint.id)

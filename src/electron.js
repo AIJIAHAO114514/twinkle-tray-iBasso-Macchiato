@@ -973,9 +973,16 @@ const defaultSettings = {
   scrollDefaultAction: "volume",
   scrollModifierAction: "brightness",
   scrollModifierKey: 17, // VK_CONTROL
-  // Substring (case-insensitive) matched against the default audio output
-  // device name to decide whether the "active" tray icon is shown.
+  // Substring (case-insensitive) used to bind the Macchiato HID controls to a
+  // Windows playback endpoint. The tray icon has its own trayActive* rule below.
   audioDeviceMatch: "macchiato",
+  // Separate rule for the solid tray icon, evaluated against the current
+  // default playback endpoint. Defaults to the original Macchiato name match.
+  trayActiveMode: "name",          // "name" | "type" | "device" | "off"
+  trayActiveName: "macchiato",
+  trayActiveType: "headphones",
+  trayActiveDeviceId: "",
+  trayActiveDeviceName: "",
   // Previously used audio output. Maintained by MacchiatoService so the
   // panel's switch button can offer to switch back across restarts.
   lastAudioOutputId: "",
@@ -1465,7 +1472,12 @@ function processSettings(newSettings = {}, sendUpdate = true) {
       lightSensor.changeSettings(newSettings.lightSensor);
     }
 
-    if (newSettings.audioDeviceMatch !== undefined) {
+    if (newSettings.audioDeviceMatch !== undefined ||
+        newSettings.trayActiveMode !== undefined ||
+        newSettings.trayActiveName !== undefined ||
+        newSettings.trayActiveType !== undefined ||
+        newSettings.trayActiveDeviceId !== undefined ||
+        newSettings.trayActiveDeviceName !== undefined) {
       macchiato?.refreshAudioMatch()
     }
 
@@ -2123,6 +2135,7 @@ function showOverlay(kind = "brightness", force = true, timeout = 3000) {
   overlayKind = kind
   canReposition = false
   pauseMouseEvents(false)
+  syncMacchiatoPolling()
 
   setAlwaysOnTop(true)
   if (settings.useAcrylic) {
@@ -2178,6 +2191,7 @@ function hotkeyOverlayHide(force = true) {
   if (overlayHideTimer) clearTimeout(overlayHideTimer)
   overlayHideTimer = null
   overlayKind = null
+  syncMacchiatoPolling()
 
   setAlwaysOnTop(false)
   canReposition = true
@@ -2535,7 +2549,7 @@ function getTrayIconPath() {
   }
   // The solid star is the "audio output is the DAC" hint, so it only applies to
   // the default icon style.
-  const variant = (icon === "icon" && macchiato?.audioOutputMatches) ? "-active" : ""
+  const variant = (icon === "icon" && macchiato?.trayIconActive) ? "-active" : ""
   return path.join(__dirname, `assets/tray-icons/${themeDir}/${icon}${variant}.ico`)
 }
 
@@ -3752,6 +3766,7 @@ ipcMain.on('panel-height', (event, height) => {
 ipcMain.on('panel-hidden', () => {
   sendToAllWindows("display-mode", "normal")
   panelState = "hidden"
+  syncMacchiatoPolling()
   if (settings.killWhenIdle) mainWindow.close()
 })
 
@@ -4438,6 +4453,7 @@ function showPanel(show = true, height = 300) {
     isAnimatingPanel = false
     sendToAllWindows("display-mode", "normal")
     panelState = "hidden"
+    syncMacchiatoPolling()
     sendToAllWindows("closePanelAnimation")
     if (!settings.useAcrylic || !settings.useNativeAnimation) {
       tryVibrancy(mainWindow, false)
@@ -4688,7 +4704,7 @@ function initMacchiato() {
     // available; the OSD timer handles the case where nothing is left.
   })
 
-  macchiato.on('audio-match', () => {
+  macchiato.on('tray-active', () => {
     try {
       if (tray) tray.setImage(getTrayIconPath())
     } catch (e) {
@@ -4703,6 +4719,17 @@ function initMacchiato() {
   macchiato.addIpc(ipcMain, { onVolumeInput: playVolumePreviewSound })
   ipcMain.handle('macchiato-open-audio-output-menu', event => openMacchiatoAudioOutputMenu(event))
   macchiato.init()
+  syncMacchiatoPolling()
+}
+
+// Live HID reads are tied to the volume row being on screen. The ordinary
+// panel counts because it contains that row; the hotkey overlay counts only
+// when it is the volume OSD. Brightness-only overlays leave the DAC idle.
+function syncMacchiatoPolling() {
+  if (!macchiato) return
+  const volumeUiVisible = panelState === "visible" ||
+    (panelState === "overlay" && overlayKind === "volume")
+  macchiato.setVolumeUiVisible(volumeUiVisible)
 }
 
 // Native popup for the panel's output picker. It is built on demand so the
@@ -4940,12 +4967,18 @@ const toggleTray = async (doRefresh = true, isOverlay = false) => {
       }
       sendMicaWallpaper()
       sendToAllWindows("display-mode", "normal")
+      // On a cold start the DAC has not been read yet (reads are on-demand).
+      // Give the first reply a short window so the volume row is present from
+      // the first frame instead of disappearing after the quick-switch row.
+      if (macchiato) await macchiato.prepareVolumeDisplay(150)
       showPanel(true, panelSize.height)
       panelState = "visible"
+      syncMacchiatoPolling()
       mainWindow.focus()
     } else {
       sendToAllWindows("display-mode", "overlay")
       panelState = "overlay"
+      syncMacchiatoPolling()
     }
     sendToAllWindows('request-height')
     mainWindow.webContents.send("tray-clicked")
@@ -5430,18 +5463,18 @@ powerMonitor.on("suspend", () => {
 })
 powerMonitor.on("lock-screen", () => {
   console.log("Event: lock-screen");
+  // HID reads and device changes are never needed while the session is
+  // locked. Suspend them unconditionally so the "Disable on Lock Screen"
+  // setting stays about monitor access and cannot decide whether we blink.
+  if (macchiato) macchiato.suspendPolling()
   if (settings.disableOnLockScreen) {
     recentlyWokeUp = true
     resumeRecoveryHandled = false
-    // Stop the DAC hotplug/volume polling while locked. It touches the HID
-    // stack every few seconds, which keeps the session input idle timer alive
-    // and prevents the display from blanking on the lock screen timeout.
-    if (macchiato) macchiato.suspendPolling()
   }
 })
 powerMonitor.on("unlock-screen", () => {
   console.log("Event: unlock-screen");
-  if (settings.disableOnLockScreen && macchiato) macchiato.resumePolling()
+  if (macchiato) macchiato.resumePolling()
   if (recentlyWokeUp) {
     if(resumeRecoveryInProgress) {
       console.log("Resume recovery is already handling unlock-screen.")

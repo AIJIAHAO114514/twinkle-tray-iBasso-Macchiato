@@ -223,6 +223,60 @@ body[data-is-win11="true"], body[data-is-win11="false"] {
     }
 }
 
+.settings-option-elem.tray-active-rule {
+    // Keep only the separator above the first setting row.
+    .settings-child-elem + .settings-child-elem,
+    .settings-child-elem + .settings-child-elem > .child-panel {
+        border-top: 0;
+    }
+
+    .settings-child-elem > .child-panel {
+        & > .content-area {
+            min-width: 0;
+            padding-right: 16px;
+        }
+
+        & > .input-area {
+            flex: 0 0 240px;
+            width: 240px;
+            max-width: none;
+            box-sizing: border-box;
+            padding-left: 0;
+            padding-right: 0;
+
+            select, input[type="text"] {
+                width: 100%;
+                min-width: 0;
+                height: 40px;
+                line-height: normal;
+                margin: 0;
+                padding: 8px 10px;
+                text-overflow: ellipsis;
+
+                &:focus-visible {
+                    border-color: var(--system-accent-color);
+                }
+            }
+        }
+    }
+
+    .tray-active-hint {
+        border-top: 0;
+        padding: 11px 20px 12px;
+        font-size: 12.5px;
+        line-height: 1.55;
+        opacity: 0.72;
+        font-family: "Segoe UI Variable Small", "Segoe UI";
+        overflow-wrap: anywhere;
+    }
+}
+
+body[data-is-win11="false"] {
+    .settings-option-elem.tray-active-rule .tray-active-hint {
+        padding: 10px;
+    }
+}
+
 body[data-is-win11="false"] {
     .pageSection {
         max-width: 540px;
