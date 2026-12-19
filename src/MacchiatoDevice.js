@@ -124,6 +124,7 @@ class MacchiatoDevice extends EventEmitter {
     this._pendingDelta = 0;
     this._pendingToggleMute = false;
     this._pendingReadTimer = null;
+    this._pendingReaderTemporary = false;
     this._readActive = false;
     this._pendingRead = null;
 
@@ -470,13 +471,15 @@ class MacchiatoDevice extends EventEmitter {
     }
     this._pendingDelta = 0;
     this._pendingToggleMute = false;
+    this._pendingReaderTemporary = false;
   }
 
   // A relative change or mute toggle is only safe against a level we have
-  // actually read. While the volume UI is closed the cache may be older than
-  // a knob turn, so ask for one on-demand report and act on its reply.
+  // actually read. While the volume UI is closed the cache may be missing or
+  // older than a knob turn, so ask for one on-demand report and act on its
+  // reply.
   _needsFreshRead() {
-    return !this._pollingActive && this.volume !== null;
+    return !this._pollingActive;
   }
 
   _queuePendingChange(delta = 0, toggle = false) {
@@ -487,6 +490,11 @@ class MacchiatoDevice extends EventEmitter {
     // Arm the fallback before the read so even a synchronous report cannot
     // leave a stale timer behind.
     this._pendingReadTimer = setTimeout(() => this._flushPendingChanges(), READ_REPLY_TIMEOUT_MS);
+    // While the panel is closed there is normally no reader running. Start a
+    // temporary one before sending READ, otherwise the device's reply has no
+    // pending HID read to land in and the adjustment times out.
+    this._pendingReaderTemporary = !this._pollingActive;
+    this._startReader();
     this.refresh();
   }
 
@@ -496,6 +504,8 @@ class MacchiatoDevice extends EventEmitter {
     // Never write to hardware on timeout; the UI action is simply dropped.
     this._pendingDelta = 0;
     this._pendingToggleMute = false;
+    if (this._pendingReaderTemporary && !this._pollingActive) this._stopReader();
+    this._pendingReaderTemporary = false;
   }
 
   // ── On-demand polling / lock-screen suspension ───────────────────
@@ -578,6 +588,8 @@ class MacchiatoDevice extends EventEmitter {
         this._emitChange();
       }
       if (delta !== 0 && toggle) this._toggleMuteNow();
+      if (this._pendingReaderTemporary && !this._pollingActive) this._stopReader();
+      this._pendingReaderTemporary = false;
       return;
     }
 

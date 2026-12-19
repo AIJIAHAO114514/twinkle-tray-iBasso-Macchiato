@@ -498,3 +498,61 @@ test('closing a device with an in-flight read defers raw close until it unwinds'
   assert.strictEqual(instance.closes, 1)
   assert.strictEqual(instance.readCallbacks.length, 0)
 })
+
+test('an idle relative adjustment starts a temporary reader and stops it after the reply', async (t) => {
+  const { instance, module } = fakeHidModule()
+  const device = new MacchiatoDevice()
+  device._hidModule = module
+  t.after(() => {
+    device._clearPendingChanges()
+    if (device._writeTimer) clearTimeout(device._writeTimer)
+    device.setPollingActive(false)
+    device.closeHandle()
+  })
+
+  device.open()
+  device.setPollingActive(true)
+  instance.emitData(Buffer.from([0x4b, 0x01, 0x3f, 0x08, 0x01, 0x10, 64, 64]))
+  assert.strictEqual(device.volume, 64)
+  device.setPollingActive(false)
+  instance.interrupt() // let the cancelled background read unwind
+  assert.strictEqual(device._readActive, false)
+  assert.strictEqual(instance.readCallbacks.length, 0)
+  instance.writes = []
+
+  assert.strictEqual(device.adjustVolume(2), true)
+  assert.strictEqual(instance.readCallbacks.length, 1)
+  assert.strictEqual(instance.writes[0][1], 0x80)
+
+  instance.emitData(Buffer.from([0x4b, 0x01, 0x3f, 0x08, 0x01, 0x10, 70, 70]))
+  assert.strictEqual(device.volume, 72)
+  assert.strictEqual(device._readActive, false)
+  assert.strictEqual(instance.readCallbacks.length, 0)
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.strictEqual(instance.writes.at(-1)[1], 0x01)
+  assert.strictEqual(instance.writes.at(-1)[6], 72)
+})
+
+test('a hidden relative adjustment with no cached level reads the device before writing', async (t) => {
+  const { instance, module } = fakeHidModule()
+  const device = new MacchiatoDevice()
+  device._hidModule = module
+  t.after(() => {
+    device._clearPendingChanges()
+    if (device._writeTimer) clearTimeout(device._writeTimer)
+    device.setPollingActive(false)
+    device.closeHandle()
+  })
+
+  device.open()
+  assert.strictEqual(device.volume, null)
+  assert.strictEqual(device.adjustVolume(-5), true)
+  assert.strictEqual(device.volume, null)
+  assert.strictEqual(instance.readCallbacks.length, 1)
+  assert.strictEqual(instance.writes[0][1], 0x80)
+
+  instance.emitData(Buffer.from([0x4b, 0x01, 0x3f, 0x08, 0x01, 0x10, 70, 70]))
+  assert.strictEqual(device.volume, 65)
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.strictEqual(instance.writes.at(-1)[6], 65)
+})
