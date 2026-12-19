@@ -16,6 +16,18 @@ const con = {
 console.log = (...e) => { e.forEach((c) => { ipc.send('log', c); con.log(c) }) }
 console.error = (...e) => { e.forEach((c) => { ipc.send('log', c); con.error(c) }) }
 
+// React reports component failures without the thrown error's stack. Forward
+// uncaught renderer errors explicitly so the session log has the real cause.
+window.addEventListener('error', (event) => {
+    const error = event.error
+    const detail = error?.stack || `${event.message} (${event.filename}:${event.lineno}:${event.colno})`
+    ipc.send('log', `UNCAUGHT: ${detail}`)
+})
+window.addEventListener('unhandledrejection', (event) => {
+    const reason = event.reason
+    ipc.send('log', `UNHANDLED REJECTION: ${reason?.stack || reason}`)
+})
+
 window.winPosition = { x: 0, y: 0, width: 0, height: 0 }
 
 let jsVars

@@ -4,7 +4,58 @@ import BrightnessPanel from "./components/BrightnessPanel";
 
 if (window.settings == undefined) window.settings = {}
 
-createRoot(document.getElementById("root")).render(<BrightnessPanel />)
+class PanelErrorBoundary extends React.Component {
+    constructor(props) {
+        super(props)
+        this.state = { error: null }
+    }
+
+    static getDerivedStateFromError(error) {
+        return { error }
+    }
+
+    retry = () => {
+        if (this.state.error) this.setState({ error: null })
+    }
+
+    componentDidCatch(error, info) {
+        console.error("Panel render failed:", error?.stack || String(error), info?.componentStack || "")
+    }
+
+    componentDidMount() {
+        // New monitor/settings snapshots are a natural point to remount after a
+        // transient partial payload; the user can also retry explicitly.
+        window.addEventListener("monitorsUpdated", this.retry)
+        window.addEventListener("settingsUpdated", this.retry)
+    }
+
+    componentWillUnmount() {
+        window.removeEventListener("monitorsUpdated", this.retry)
+        window.removeEventListener("settingsUpdated", this.retry)
+    }
+
+    render() {
+        if (!this.state.error) return this.props.children
+        const isChinese = String(navigator.language || "").toLowerCase().startsWith("zh")
+        return (
+            <div id="panel" className="window-base" data-theme={window.settings?.theme || "default"}>
+                <div className="titlebar"><div className="title">Twinkle Tray</div></div>
+                <div className="no-displays-message" role="alert">
+                    {isChinese ? "面板渲染出错，已暂停界面更新。" : "The panel failed to render and UI updates are paused."}
+                    <div style={{ marginTop: "12px" }}>
+                        <button className="button" type="button" onClick={this.retry}>{isChinese ? "重试" : "Retry"}</button>
+                    </div>
+                </div>
+            </div>
+        )
+    }
+}
+
+createRoot(document.getElementById("root")).render(
+    <PanelErrorBoundary>
+        <BrightnessPanel />
+    </PanelErrorBoundary>
+)
 
 window.updateMica = () => {
     const pos = [window.winPosition[0], window.winPosition[1]]

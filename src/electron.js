@@ -572,15 +572,14 @@ async function getVCP(monitor, code) {
   // Offset/cycle hotkeys need a real value; don't let a synchronous
   // capabilities request turn their three-second timeout into -1.
   await waitForMonitorWorkerIdle()
-  return new Promise((resolve, reject) => {
-    if (!monitor || !code) resolve(-1);
+  return new Promise((resolve) => {
+    if (!monitor || !code) return resolve(-1);
     const vcpParsed = parseInt(`0x${parseInt(code).toString(16).toUpperCase()}`)
     const hwid = (typeof monitor === "object" ? monitor.hwid.join("#") : monitor)
-    const timeout = setTimeout(() => {
-      resolve(-1) // Timed out
-    }, 3000)
-    monitorsThread.once(`getVCP::${hwid}::${vcpParsed}`, data => {
+    const eventName = `getVCP::${hwid}::${vcpParsed}`
+    const onData = data => {
       clearTimeout(timeout)
+      monitorsThread.removeListener(eventName, onData)
       // Write VCP values to monitor object
       if(data?.value?.[0] != undefined) {
         try {
@@ -591,12 +590,24 @@ async function getVCP(monitor, code) {
         }
       }
       resolve(data?.value?.[0])
-    })
-    monitorsThread.send({
-      type: "getVCP",
-      code: vcpParsed,
-      monitor: hwid
-    })
+    }
+    const timeout = setTimeout(() => {
+      monitorsThread.removeListener(eventName, onData)
+      resolve(-1) // Timed out
+    }, 3000)
+    monitorsThread.once(eventName, onData)
+    try {
+      monitorsThread.send({
+        type: "getVCP",
+        code: vcpParsed,
+        monitor: hwid
+      })
+    } catch (e) {
+      clearTimeout(timeout)
+      monitorsThread.removeListener(eventName, onData)
+      console.log("Couldn't request VCP:", e)
+      resolve(-1)
+    }
   })
 }
 

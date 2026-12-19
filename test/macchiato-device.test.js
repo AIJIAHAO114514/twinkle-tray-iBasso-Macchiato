@@ -93,6 +93,7 @@ test('adjustVolume uses the fallback level before the first read', () => {
 test('a muted device ignores its own zero reports', () => {
   const device = fakeDevice({ volume: 40 })
   device.toggleMute()
+  device._lastWriteAt = 0
 
   let changes = 0
   device.on('change', () => changes++)
@@ -105,6 +106,7 @@ test('a muted device ignores its own zero reports', () => {
 test('a non-zero report while muted un-mutes and publishes the change', () => {
   const device = fakeDevice({ volume: 40 })
   device.toggleMute()
+  device._lastWriteAt = 0
 
   let state = null
   device.on('change', (next) => { state = next })
@@ -118,6 +120,7 @@ test('a non-zero report while muted un-mutes and publishes the change', () => {
 test('un-muting from a report does not swallow the change when the level is unchanged', () => {
   const device = fakeDevice({ volume: 40 })
   device.toggleMute()
+  device._lastWriteAt = 0
 
   let changes = 0
   device.on('change', () => changes++)
@@ -290,18 +293,80 @@ test('mute toggle while hidden waits for the real level before muting', (t) => {
   assert.strictEqual(device.writes.at(-1)[6], 0)
 })
 
-test('a pending relative step falls back to the cached level if no reply arrives', async (t) => {
+test('a pending relative step is dropped instead of writing a stale level on timeout', async (t) => {
   const device = fakeDevice({ volume: 40 })
   device._pollingActive = false
+  device.writes = []
   t.after(() => {
     device._clearPendingChanges()
     if (device._writeTimer) clearTimeout(device._writeTimer)
   })
 
   device.adjustVolume(3)
+  assert.strictEqual(device.writes.length, 1)
+  assert.strictEqual(device.writes[0][1], 0x80)
   await new Promise(resolve => setTimeout(resolve, 240))
-  assert.strictEqual(device.volume, 43)
+  assert.strictEqual(device.volume, 40)
+  assert.strictEqual(device.writes.length, 1)
   assert.strictEqual(device._pendingReadTimer, null)
+  assert.strictEqual(device._pendingDelta, 0)
+  assert.strictEqual(device._writeTimer, null)
+})
+
+test('a stale report cannot change the value of a queued volume write', async (t) => {
+  const device = fakeDevice({ volume: 50 })
+  t.after(() => {
+    device._clearPendingChanges()
+    if (device._writeTimer) clearTimeout(device._writeTimer)
+  })
+
+  assert.strictEqual(device.setVolume(80), true)
+  // A reply to the previous poll arrives inside the 25ms coalescing window.
+  device._handleReport(Buffer.from([0x4b, 0x01, 0x3f, 0x08, 0x01, 0x10, 65, 65]))
+  assert.strictEqual(device.volume, 80)
+  assert.strictEqual(device.writes.length, 0)
+
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.strictEqual(device.volume, 80)
+  assert.strictEqual(device.writes.at(-1)[6], 80)
+
+  // A late report from before the write is ignored during the settle window.
+  device._lastWriteAt = Date.now()
+  device._handleReport(Buffer.from([0x4b, 0x01, 0x3f, 0x08, 0x01, 0x10, 60, 60]))
+  assert.strictEqual(device.volume, 80)
+})
+
+test('a pending mute toggle is dropped if the device never answers', async (t) => {
+  const device = fakeDevice({ volume: 40 })
+  device._pollingActive = false
+  device.writes = []
+  t.after(() => {
+    device._clearPendingChanges()
+    if (device._writeTimer) clearTimeout(device._writeTimer)
+  })
+
+  assert.strictEqual(device.toggleMute(), true)
+  assert.strictEqual(device.writes.length, 1)
+  assert.strictEqual(device.writes[0][1], 0x80)
+  await new Promise(resolve => setTimeout(resolve, 240))
+  assert.strictEqual(device.muted, false)
+  assert.strictEqual(device.writes.length, 1)
+  assert.strictEqual(device._pendingToggleMute, false)
+})
+
+test('a failed unmute write keeps the muted state and reports failure', () => {
+  const device = fakeDevice({ volume: 40 })
+  assert.strictEqual(device.toggleMute(), true)
+  device._lastWriteAt = 0
+  device._write = () => false
+  let changes = 0
+  device.on('change', () => changes++)
+
+  assert.strictEqual(device.toggleMute(), false)
+  assert.strictEqual(device.muted, true)
+  assert.strictEqual(device.volume, 40)
+  assert.strictEqual(device.preMuteVolume, 40)
+  assert.strictEqual(changes, 0)
 })
 
 function fakeHidModule() {

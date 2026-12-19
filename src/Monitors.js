@@ -1348,8 +1348,9 @@ let win32Failed = false
 getMonitorsWin32 = () => {
     let foundDisplays = {}
     return new Promise(async (resolve, reject) => {
+        let timeout = null
         try {
-            const timeout = setTimeout(() => { win32Failed = true; console.log("getMonitorsWin32 Timed out."); reject({}) }, 4000)
+            timeout = setTimeout(() => { win32Failed = true; console.log("getMonitorsWin32 Timed out."); reject({}) }, 4000)
             let displays = []
             const displayConfig = await w32disp.extractDisplayConfig()
 
@@ -1386,6 +1387,8 @@ getMonitorsWin32 = () => {
             clearTimeout(timeout)
         } catch (e) {
             console.log(`getMonitorsWin32: Failed to get all monitors. (L2)`, e)
+        } finally {
+            clearTimeout(timeout)
         }
         lastWin32 = deepCopy(foundDisplays)
         resolve(foundDisplays)
@@ -1395,11 +1398,12 @@ getMonitorsWin32 = () => {
 getFeaturesDDC = (ddcciMethod = "accurate", coreOnly = false) => {
     const monitorFeatures = {}
     return new Promise(async (resolve, reject) => {
+        let timeout = null
         try {
             // If the whole scan runs too long, return whatever was collected
             // so far rather than failing every display.
             let timedOut = false
-            const timeout = setTimeout(() => {
+            timeout = setTimeout(() => {
                 timedOut = true
                 console.log("getFeaturesDDC Timed out. Returning partial results.")
                 const snapshot = deepCopy(monitorFeatures)
@@ -1490,6 +1494,8 @@ getFeaturesDDC = (ddcciMethod = "accurate", coreOnly = false) => {
         } catch (e) {
             console.log(`getFeaturesDDC: Failed to get features.`)
             console.log(e)
+        } finally {
+            clearTimeout(timeout)
         }
 
         resolve(monitorFeatures)

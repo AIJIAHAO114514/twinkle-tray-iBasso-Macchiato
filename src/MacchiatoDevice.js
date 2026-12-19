@@ -113,6 +113,7 @@ class MacchiatoDevice extends EventEmitter {
     this._hidModule = undefined;
     this._lastWriteAt = 0;
     this._writeTimer = null;
+    this._pendingWriteVolume = null;
     this._writeFailures = 0;
     this._refreshTimer = null;
     this._watchDebounceTimer = null;
@@ -211,6 +212,7 @@ class MacchiatoDevice extends EventEmitter {
       clearTimeout(this._writeTimer);
       this._writeTimer = null;
     }
+    this._pendingWriteVolume = null;
     this._writeFailures = 0;
     const hid = this.hid;
     const pendingRead = this._pendingRead;
@@ -376,7 +378,6 @@ class MacchiatoDevice extends EventEmitter {
     if (!this.hid) return false;
     try {
       this.hid.write(Array.from(buffer));
-      this._lastWriteAt = Date.now();
       this._writeFailures = 0;
       return true;
     } catch (e) {
@@ -390,30 +391,47 @@ class MacchiatoDevice extends EventEmitter {
 
   // Coalesces a burst of volume changes into one transfer carrying the final
   // value. The local state is already updated, so the UI never waits.
-  _queueVolumeWrite() {
+  _queueVolumeWrite(volume = this.volume) {
+    // Fix the target at queue time. Incoming reports must not change the value
+    // this write ends up sending (and the pending write owns it exclusively).
+    this._pendingWriteVolume = clampVolume(volume);
     if (this._writeTimer) return;
     this._writeTimer = setTimeout(() => {
+      const target = this._pendingWriteVolume;
       this._writeTimer = null;
-      if (this.connected) this._write(buildSetVolumeCommand(this.volume));
+      this._pendingWriteVolume = null;
+      if (this.connected && target !== null) {
+        if (this._write(buildSetVolumeCommand(target))) {
+          this._lastWriteAt = Date.now();
+        }
+      }
     }, WRITE_COALESCE_MS);
   }
 
   // Mute is a discrete action: it has to land now, not after the coalescing
   // window, and it must carry whatever value the user just dialled in.
-  _writeVolumeNow() {
+  _writeVolumeNow(volume = this.volume) {
     if (this._writeTimer) {
       clearTimeout(this._writeTimer);
       this._writeTimer = null;
     }
+    this._pendingWriteVolume = null;
     if (!this.connected) return false;
-    return this._write(buildSetVolumeCommand(this.volume));
+    const sent = this._write(buildSetVolumeCommand(volume));
+    if (sent) this._lastWriteAt = Date.now();
+    return sent;
+  }
+
+  _isWriteSettling() {
+    return !!(this._writeTimer ||
+      this._pendingWriteVolume !== null ||
+      Date.now() - this._lastWriteAt < WRITE_SETTLE_MS);
   }
 
   refresh() {
     // Don't interleave a read with a write that just happened, or with one that
     // is still waiting for the coalescing window.
-    if (this._writeTimer) return;
-    if (Date.now() - this._lastWriteAt < WRITE_SETTLE_MS) return;
+    if (this._isWriteSettling()) return;
     if (!this.connected) return;
     this._write(READ_VOLUME_COMMAND);
   }
@@ -474,17 +492,10 @@ class MacchiatoDevice extends EventEmitter {
 
   _flushPendingChanges() {
     this._pendingReadTimer = null;
-    const delta = this._pendingDelta;
-    const toggle = this._pendingToggleMute;
+    // A missing reply is not evidence that the cached level is still valid.
+    // Never write to hardware on timeout; the UI action is simply dropped.
     this._pendingDelta = 0;
     this._pendingToggleMute = false;
-    if (!this.connected) return;
-
-    if (delta !== 0) {
-      const base = this.volume === null ? this.fallbackVolume : this.volume;
-      this.setVolume(base + delta);
-    }
-    if (toggle) this._toggleMuteNow();
   }
 
   // ── On-demand polling / lock-screen suspension ───────────────────
@@ -523,6 +534,10 @@ class MacchiatoDevice extends EventEmitter {
   _handleReport(buffer) {
     const volume = parseVolumeReport(buffer);
     if (volume === null) return;
+    // Reports already in flight when the user writes are stale by definition.
+    // Keep the optimistic value until the write window has settled, then let
+    // the next poll reconcile with the device.
+    if (this._isWriteSettling()) return;
 
     const hasPendingChange = !!this._pendingReadTimer ||
       this._pendingDelta !== 0 ||
@@ -598,7 +613,7 @@ class MacchiatoDevice extends EventEmitter {
       this.preMuteVolume = null;
     }
     this._emitChange();
-    this._queueVolumeWrite();
+    this._queueVolumeWrite(target);
     return true;
   }
 
@@ -625,22 +640,18 @@ class MacchiatoDevice extends EventEmitter {
   _toggleMuteNow() {
     if (this.muted) {
       const restore = this.preMuteVolume === null ? (this.volume || 50) : this.preMuteVolume;
+      if (!this._writeVolumeNow(restore)) return false;
       this.muted = false;
       this.preMuteVolume = null;
       this.volume = restore;
       this.fallbackVolume = restore;
       this._emitChange();
-      this._writeVolumeNow();
       return true;
     }
 
     const remembered = this.volume === null ? 50 : this.volume;
     // A queued write would land after the mute and undo it.
-    if (this._writeTimer) {
-      clearTimeout(this._writeTimer);
-      this._writeTimer = null;
-    }
-    if (!this._write(buildSetVolumeCommand(0))) return false;
+    if (!this._writeVolumeNow(0)) return false;
 
     this.preMuteVolume = remembered;
     this.muted = true;
